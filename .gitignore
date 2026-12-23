@@ -1,0 +1,83 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# OS files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# Apple / Xcode / Swift
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xccheckout
+*.xcscmblueprint
+*.hmap
+*.ipa
+*.dSYM/
+*.dSYM.zip
+*.xcframework/
+*.xcresult/
+
+# Android / Gradle
+.gradle/
+apps/android/.cxx/
+apps/android/build/
+apps/android/*/build/
+apps/android/local.properties
+apps/android/**/jniLibs/
+.externalNativeBuild/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.jks
+*.keystore
+
+# CMake / Windows / Linux native build outputs
+apps/windows/build/
+apps/windows/out/
+apps/linux/build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+.vs/
+*.vcxproj.user
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.o
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# Local environment / secrets
+.env
+.env.local

@@ -1,0 +1,95 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Matt Carroll"]
+
+[workspace.dependencies]
+# Shared workspace dependencies will be declared here as crates grow.
+
+# ---------------------------------------------------------------------------
+# Workspace-wide static analysis & lint policy
+#
+# Crates inherit these rules via `[lints] workspace = true`.
+# Keep rules at `warn` locally so iteration stays fast, and enforce them in CI
+# with `cargo clippy --workspace --all-targets -- -D warnings`.
+# ---------------------------------------------------------------------------
+
+[workspace.lints.rust]
+# Safety & API hygiene
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+# Strictness & consistency
+elided_lifetimes_in_paths = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "warn"
+invalid_codeblock_attributes = "warn"
+invalid_html_tags = "warn"
+bare_urls = "warn"
+
+[workspace.lints.clippy]
+# Broad lint groups (priority = -1 so specific rules below override them)
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+# Curated restriction lints: prevent silent panics, debug leftovers, and drift.
+# (Test-only relaxations are configured in `clippy.toml`.)
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+exit = "warn"
+
+# Strict unsafe discipline (enforced in future FFI crates that opt into unsafe)
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+# Consistency & anti-drift (especially helpful with AI-assisted edits)
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+empty_structs_with_brackets = "warn"
+float_cmp_const = "warn"
+lossy_float_literal = "warn"
+mem_forget = "warn"
+mod_module_files = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+same_name_method = "warn"
+semicolon_outside_block = "warn"
+verbose_file_reads = "warn"
+
+# Pragmatic allows for noisy false positives in pedantic/nursery/cargo
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+multiple_crate_versions = "allow"
+option_if_let_else = "allow"
+significant_drop_tightening = "allow"
+# Re-enable once crates have repository/keywords/categories set for crates.io:
+cargo_common_metadata = "allow"

@@ -1,0 +1,12 @@
+[package]
+name = "attributed_text"
+description = "Rendering-agnostic text with arbitrary metadata spans and inline placeholders."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

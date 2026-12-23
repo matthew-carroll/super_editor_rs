@@ -1,0 +1,10 @@
+# Clippy workspace configuration.
+# Library code is strictly linted against panics and debug prints via Cargo.toml,
+# while unit/integration tests remain ergonomic.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = true
