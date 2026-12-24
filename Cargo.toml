@@ -5,10 +5,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["Matt Carroll"]
+repository = "https://github.com/matthew-carroll/super_editor_rs"
 
 [workspace.dependencies]
 # Shared workspace dependencies will be declared here as crates grow.
@@ -91,5 +91,3 @@ must_use_candidate = "allow"
 multiple_crate_versions = "allow"
 option_if_let_else = "allow"
 significant_drop_tightening = "allow"
-# Re-enable once crates have repository/keywords/categories set for crates.io:
-cargo_common_metadata = "allow"

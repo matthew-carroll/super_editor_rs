@@ -35,6 +35,13 @@ cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
+To check API compatibility locally against a previous release tag (also run automatically on `<crate>-v*` release tags via `.github/workflows/release-check.yml`):
+
+```sh
+cargo install cargo-semver-checks --locked
+cargo semver-checks --package attributed_text --baseline-rev attributed_text-v0.1.0
+```
+
 ### Cross-Compilation Targets (for later FFI/native linking)
 
 ```sh

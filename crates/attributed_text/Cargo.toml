@@ -1,10 +1,14 @@
 [package]
 name = "attributed_text"
-description = "Rendering-agnostic text with arbitrary metadata spans and inline placeholders."
-version.workspace = true
+version = "0.1.0"
+description = "Rich text metadata, e.g. bold, italics, links, mentions, placeholders."
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["text", "rich-text", "editor", "spans", "attributed-text"]
+categories = ["text-processing", "data-structures"]
 
 [dependencies]
 

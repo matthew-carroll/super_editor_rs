@@ -1,0 +1,80 @@
+name: Release SemVer Check
+
+on:
+  push:
+    tags:
+      - "*-v*"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Optional crate name to check (leave empty to check all released workspace crates)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  semver:
+    name: SemVer Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-semver-checks
+        uses: taiki-e/install-action@cargo-semver-checks
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo-semver-checks
+        shell: bash
+        env:
+          INPUT_PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+
+          repo_url="https://github.com/${{ github.repository }}"
+          current_tag=""
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            current_tag="${GITHUB_REF_NAME}"
+            crates="${current_tag%-v*}"
+          elif [[ -n "${INPUT_PACKAGE}" ]]; then
+            crates="${INPUT_PACKAGE}"
+          else
+            crates=$(cargo metadata --no-deps --format-version 1 \
+              | jq -r '.packages[] | select((.publish == null or (.publish | length) > 0) and any(.targets[]; .kind | index("lib"))) | .name')
+          fi
+
+          for crate in $crates; do
+            previous_tag=$(git tag -l "${crate}-v*" --sort=-v:refname \
+              | { grep -vxF "${current_tag}" || true; } \
+              | head -n 1)
+
+            if [[ -n "$previous_tag" ]]; then
+              echo "::group::Checking ${crate} against previous tag ${previous_tag}"
+              cargo semver-checks --package "$crate" --baseline-rev "$previous_tag"
+              echo "::endgroup::"
+              continue
+            fi
+
+            published_repo=$(curl -fsSL -H "User-Agent: super_editor_rs-ci" \
+              "https://crates.io/api/v1/crates/${crate}" 2>/dev/null \
+              | jq -r '.crate.repository // empty' || true)
+
+            if [[ -n "$published_repo" && "${published_repo%/}" == "${repo_url%/}" ]]; then
+              echo "::group::Checking ${crate} against crates.io"
+              cargo semver-checks --package "$crate"
+              echo "::endgroup::"
+            else
+              echo "Skipping ${crate}: first release (no previous '${crate}-v*' tag and not yet published from ${repo_url} on crates.io)."
+            fi
+          done
