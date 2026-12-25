@@ -1,6 +1,9 @@
 //! Integration tests for [`AttributedSpans`], conflict/merge resolution,
 //! collapsing, markers/events, and structural span operations.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use attributed_text::{
     AddAttributionOptions, AttributedSpans, AttributedTextError, Attribution, AttributionData,
     AttributionEvent, AttributionSpan, MultiAttributionSpan, SpanMarker, SpanMarkerType,
@@ -42,17 +45,30 @@ fn link(url: &'static str) -> Attribution {
     Attribution::new(Link { url })
 }
 
+fn hash_of<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[test]
 fn add_merges_overlapping_and_adjacent_compatible_spans() {
-    let mut spans = AttributedSpans::new();
-    assert!(spans.is_empty());
+    let empty = AttributedSpans::new();
+    assert!(empty.is_empty());
 
-    spans.add_attribution(bold(), 0..4).unwrap();
-    spans.add_attribution(bold(), 4..8).unwrap(); // touches right
-    spans.add_attribution(bold(), 6..10).unwrap(); // overlaps
-    spans.add_attribution(bold(), 12..15).unwrap(); // separate
-    spans.add_attribution(bold(), 10..12).unwrap(); // bridges gap
+    let spans = empty
+        .add_attribution(bold(), 0..4)
+        .unwrap()
+        .add_attribution(bold(), 4..8) // touches right
+        .unwrap()
+        .add_attribution(bold(), 6..10) // overlaps
+        .unwrap()
+        .add_attribution(bold(), 12..15) // separate
+        .unwrap()
+        .add_attribution(bold(), 10..12) // bridges gap
+        .unwrap();
 
+    assert!(empty.is_empty());
     assert_eq!(
         spans.spans_for_id("bold"),
         &[AttributionSpan::new(bold(), 0..15)]
@@ -62,16 +78,13 @@ fn add_merges_overlapping_and_adjacent_compatible_spans() {
 
 #[test]
 fn add_with_auto_merge_false_keeps_adjacent_spans_distinct() {
-    let mut spans = AttributedSpans::new();
     let opts = AddAttributionOptions::new().with_auto_merge(false);
 
-    spans
+    let spans = AttributedSpans::new()
         .add_attribution_with_options(bold(), 0..4, opts)
-        .unwrap();
-    spans
+        .unwrap()
         .add_attribution_with_options(bold(), 4..8, opts)
-        .unwrap();
-    spans
+        .unwrap()
         .add_attribution_with_options(bold(), 8..12, opts)
         .unwrap();
 
@@ -89,22 +102,23 @@ fn add_with_auto_merge_false_keeps_adjacent_spans_distinct() {
     assert_eq!(spans.attributions_throughout(0..12), vec![bold()]);
 
     // Overlapping compatible range merges the spans it overlaps without disturbing untouched seams.
-    spans
+    let merged = spans
         .add_attribution_with_options(bold(), 2..6, opts)
         .unwrap();
     assert_eq!(
-        spans.spans_for_id("bold"),
+        merged.spans_for_id("bold"),
         &[
             AttributionSpan::new(bold(), 0..8),
             AttributionSpan::new(bold(), 8..12)
         ]
     );
+    // Original stays untouched.
+    assert_eq!(spans.spans_for_id("bold").len(), 3);
 }
 
 #[test]
 fn conflicting_same_id_fails_atomically_by_default() {
-    let mut spans = AttributedSpans::new();
-    spans
+    let spans = AttributedSpans::new()
         .add_attribution(link("https://a.example"), 2..8)
         .unwrap();
     let snapshot = spans.clone();
@@ -120,15 +134,15 @@ fn conflicting_same_id_fails_atomically_by_default() {
             conflict_range: 5..8,
         }
     );
-    // Atomicity: original spans remain untouched.
+    // Original spans remain untouched.
     assert_eq!(spans, snapshot);
 
     // Touching (non-overlapping) conflicting spans are allowed.
-    spans
+    let updated = spans
         .add_attribution(link("https://b.example"), 8..12)
         .unwrap();
     assert_eq!(
-        spans.spans_for_id("link"),
+        updated.spans_for_id("link"),
         &[
             AttributionSpan::new(link("https://a.example"), 2..8),
             AttributionSpan::new(link("https://b.example"), 8..12),
@@ -138,12 +152,12 @@ fn conflicting_same_id_fails_atomically_by_default() {
 
 #[test]
 fn overwrite_conflicting_splits_clips_and_coalesces_flanking_spans() {
-    let mut spans = AttributedSpans::new();
     let overwrite = AddAttributionOptions::overwrite();
 
     // Split in the middle: [0..10 A] + overwrite [3..7 B] => [0..3 A, 3..7 B, 7..10 A]
-    spans.add_attribution(link("A"), 0..10).unwrap();
-    spans
+    let spans = AttributedSpans::new()
+        .add_attribution(link("A"), 0..10)
+        .unwrap()
         .add_attribution_with_options(link("B"), 3..7, overwrite)
         .unwrap();
     assert_eq!(
@@ -156,24 +170,25 @@ fn overwrite_conflicting_splits_clips_and_coalesces_flanking_spans() {
     );
 
     // Overwriting [3..7] back with A merges with both flanking A spans into [0..10 A].
-    spans
+    let restored = spans
         .add_attribution_with_options(link("A"), 3..7, overwrite)
         .unwrap();
     assert_eq!(
-        spans.spans_for_id("link"),
+        restored.spans_for_id("link"),
         &[AttributionSpan::new(link("A"), 0..10)]
     );
 
     // Partial left/right overwrite across a boundary:
     // [0..5 A, 5..10 B] + overwrite [2..7 A] => [0..7 A, 7..10 B]
-    spans.clear_all();
-    spans.add_attribution(link("A"), 0..5).unwrap();
-    spans.add_attribution(link("B"), 5..10).unwrap();
-    spans
+    let left_partial = AttributedSpans::new()
+        .add_attribution(link("A"), 0..5)
+        .unwrap()
+        .add_attribution(link("B"), 5..10)
+        .unwrap()
         .add_attribution_with_options(link("A"), 2..7, overwrite)
         .unwrap();
     assert_eq!(
-        spans.spans_for_id("link"),
+        left_partial.spans_for_id("link"),
         &[
             AttributionSpan::new(link("A"), 0..7),
             AttributionSpan::new(link("B"), 7..10)
@@ -181,14 +196,15 @@ fn overwrite_conflicting_splits_clips_and_coalesces_flanking_spans() {
     );
 
     // Reverse side: [0..5 B, 5..10 A] + overwrite [3..8 A] => [0..3 B, 3..10 A]
-    spans.clear_all();
-    spans.add_attribution(link("B"), 0..5).unwrap();
-    spans.add_attribution(link("A"), 5..10).unwrap();
-    spans
+    let right_partial = AttributedSpans::new()
+        .add_attribution(link("B"), 0..5)
+        .unwrap()
+        .add_attribution(link("A"), 5..10)
+        .unwrap()
         .add_attribution_with_options(link("A"), 3..8, overwrite)
         .unwrap();
     assert_eq!(
-        spans.spans_for_id("link"),
+        right_partial.spans_for_id("link"),
         &[
             AttributionSpan::new(link("B"), 0..3),
             AttributionSpan::new(link("A"), 3..10)
@@ -198,11 +214,13 @@ fn overwrite_conflicting_splits_clips_and_coalesces_flanking_spans() {
 
 #[test]
 fn non_mergeable_attribution_never_merges_and_conflicts_on_overlap() {
-    let mut spans = AttributedSpans::new();
     let tok = Attribution::new(NonMergeableToken("x"));
 
-    spans.add_attribution(tok.clone(), 0..3).unwrap();
-    spans.add_attribution(tok.clone(), 3..6).unwrap();
+    let spans = AttributedSpans::new()
+        .add_attribution(tok.clone(), 0..3)
+        .unwrap()
+        .add_attribution(tok.clone(), 3..6)
+        .unwrap();
     assert_eq!(
         spans.spans_for_id("token"),
         &[
@@ -219,14 +237,18 @@ fn non_mergeable_attribution_never_merges_and_conflicts_on_overlap() {
 
 #[test]
 fn remove_clear_and_toggle_operations() {
-    let mut spans = AttributedSpans::new();
-    spans.add_attribution(bold(), 0..10).unwrap();
-    spans.add_attribution(italics(), 2..8).unwrap();
-    spans.add_attribution(link("A"), 0..5).unwrap();
-    spans.add_attribution(link("B"), 5..10).unwrap();
+    let spans = AttributedSpans::new()
+        .add_attribution(bold(), 0..10)
+        .unwrap()
+        .add_attribution(italics(), 2..8)
+        .unwrap()
+        .add_attribution(link("A"), 0..5)
+        .unwrap()
+        .add_attribution(link("B"), 5..10)
+        .unwrap();
 
     // Remove bold in middle splits [0..10] -> [0..3, 7..10].
-    spans.remove_attribution(&bold(), 3..7).unwrap();
+    let spans = spans.remove_attribution(&bold(), 3..7).unwrap();
     assert_eq!(
         spans.spans_for_id("bold"),
         &[
@@ -236,14 +258,14 @@ fn remove_clear_and_toggle_operations() {
     );
 
     // Removing link("A") over 0..10 leaves link("B") untouched.
-    spans.remove_attribution(&link("A"), 0..10).unwrap();
+    let spans = spans.remove_attribution(&link("A"), 0..10).unwrap();
     assert_eq!(
         spans.spans_for_id("link"),
         &[AttributionSpan::new(link("B"), 5..10)]
     );
 
     // Removing by ID removes link("B") regardless of payload.
-    spans.remove_attributions_by_id("link", 6..9).unwrap();
+    let spans = spans.remove_attributions_by_id("link", 6..9).unwrap();
     assert_eq!(
         spans.spans_for_id("link"),
         &[
@@ -253,14 +275,14 @@ fn remove_clear_and_toggle_operations() {
     );
 
     // Toggle bold on 0..10: not fully covered -> fills entire 0..10.
-    spans.toggle_attribution(bold(), 0..10).unwrap();
+    let spans = spans.toggle_attribution(bold(), 0..10).unwrap();
     assert_eq!(
         spans.spans_for_id("bold"),
         &[AttributionSpan::new(bold(), 0..10)]
     );
 
     // Toggle bold on 2..6: fully covered -> removes 2..6.
-    spans.toggle_attribution(bold(), 2..6).unwrap();
+    let spans = spans.toggle_attribution(bold(), 2..6).unwrap();
     assert_eq!(
         spans.spans_for_id("bold"),
         &[
@@ -270,20 +292,20 @@ fn remove_clear_and_toggle_operations() {
     );
 
     // Clear all attributions in 0..10 removes every ID bucket.
-    spans.clear_attributions(0..10).unwrap();
-    assert!(spans.is_empty());
-    assert_eq!(spans.span_count(), 0);
+    let cleared = spans.clear_attributions(0..10).unwrap();
+    assert!(cleared.is_empty());
+    assert_eq!(cleared.span_count(), 0);
 }
 
 #[test]
 fn empty_and_inverted_range_edge_cases() {
-    let mut spans = AttributedSpans::new();
+    let spans = AttributedSpans::new();
     // Empty ranges are no-ops.
-    spans.add_attribution(bold(), 3..3).unwrap();
-    spans.remove_attribution(&bold(), 3..3).unwrap();
-    spans.toggle_attribution(bold(), 3..3).unwrap();
-    spans.clear_attributions(3..3).unwrap();
-    spans.contract_range(3..3).unwrap();
+    assert_eq!(spans.add_attribution(bold(), 3..3).unwrap(), spans);
+    assert_eq!(spans.remove_attribution(&bold(), 3..3).unwrap(), spans);
+    assert_eq!(spans.toggle_attribution(bold(), 3..3).unwrap(), spans);
+    assert_eq!(spans.clear_attributions(3..3).unwrap(), spans);
+    assert_eq!(spans.contract_range(3..3).unwrap(), spans);
     assert!(spans.is_empty());
     assert!(spans.has_attributions_within(3..3, &[]));
     assert!(!spans.has_attributions_within(3..3, &[bold()]));
@@ -324,14 +346,13 @@ fn empty_and_inverted_range_edge_cases() {
 
 #[test]
 fn span_queries_and_constraining() {
-    let mut spans = AttributedSpans::from_spans([
+    let spans = AttributedSpans::from_spans([
         AttributionSpan::new(bold(), 2..8),
         AttributionSpan::new(italics(), 5..10),
     ])
+    .unwrap()
+    .add_attribution(link("https://example.com"), 8..12)
     .unwrap();
-    spans
-        .add_attribution(link("https://example.com"), 8..12)
-        .unwrap();
 
     assert!(!spans.has_attribution_at(1, &bold()));
     assert!(spans.has_attribution_at(2, &bold()));
@@ -357,14 +378,13 @@ fn span_queries_and_constraining() {
 
 #[test]
 fn markers_events_and_collapse_spans() {
-    let mut spans = AttributedSpans::from_spans([
+    let spans = AttributedSpans::from_spans([
         AttributionSpan::new(bold(), 2..8),
         AttributionSpan::new(italics(), 5..10),
     ])
+    .unwrap()
+    .add_attribution(link("https://example.com"), 8..12)
     .unwrap();
-    spans
-        .add_attribution(link("https://example.com"), 8..12)
-        .unwrap();
 
     // Markers at offset 8 must put bold's End before link's Start.
     let markers = spans.markers();
@@ -466,33 +486,44 @@ fn markers_events_and_collapse_spans() {
 
 #[test]
 fn structural_span_operations_push_expand_contract_and_copy() {
-    let mut spans = AttributedSpans::new();
-    spans.add_attribution(bold(), 0..4).unwrap();
-    spans.add_attribution(bold(), 8..12).unwrap();
-    spans.add_attribution(italics(), 2..10).unwrap();
+    let base = AttributedSpans::new()
+        .add_attribution(bold(), 0..4)
+        .unwrap()
+        .add_attribution(bold(), 8..12)
+        .unwrap()
+        .add_attribution(italics(), 2..10)
+        .unwrap();
 
     // Contracting 4..8 removes gap between the two bold spans -> they coalesce!
-    spans.contract_range(4..8).unwrap();
+    let contracted = base.contract_range(4..8).unwrap();
     assert_eq!(
-        spans.spans_for_id("bold"),
+        contracted.spans_for_id("bold"),
         &[AttributionSpan::new(bold(), 0..8)]
     );
     assert_eq!(
-        spans.spans_for_id("italics"),
+        contracted.spans_for_id("italics"),
         &[AttributionSpan::new(italics(), 2..6)]
+    );
+    // Original `base` is unaffected.
+    assert_eq!(
+        base.spans_for_id("bold"),
+        &[
+            AttributionSpan::new(bold(), 0..4),
+            AttributionSpan::new(bold(), 8..12)
+        ]
     );
 
     // push_back_from splits spans crossing offset and shifts trailing spans.
-    spans.push_back_from(4, 3);
+    let split = contracted.push_back_from(4, 3);
     assert_eq!(
-        spans.spans_for_id("bold"),
+        split.spans_for_id("bold"),
         &[
             AttributionSpan::new(bold(), 0..4),
             AttributionSpan::new(bold(), 7..11)
         ]
     );
     assert_eq!(
-        spans.spans_for_id("italics"),
+        split.spans_for_id("italics"),
         &[
             AttributionSpan::new(italics(), 2..4),
             AttributionSpan::new(italics(), 7..9)
@@ -500,16 +531,16 @@ fn structural_span_operations_push_expand_contract_and_copy() {
     );
 
     // expand_at stretches spans strictly crossing offset and shifts spans starting >= offset.
-    spans.expand_at(3, 2);
+    let expanded = split.expand_at(3, 2);
     assert_eq!(
-        spans.spans_for_id("bold"),
+        expanded.spans_for_id("bold"),
         &[
             AttributionSpan::new(bold(), 0..6),
             AttributionSpan::new(bold(), 9..13)
         ]
     );
     assert_eq!(
-        spans.spans_for_id("italics"),
+        expanded.spans_for_id("italics"),
         &[
             AttributionSpan::new(italics(), 2..6),
             AttributionSpan::new(italics(), 9..11)
@@ -517,7 +548,7 @@ fn structural_span_operations_push_expand_contract_and_copy() {
     );
 
     // copy_region clips and rebases to 0..range.len().
-    let region = spans.copy_region(3..10).unwrap();
+    let region = expanded.copy_region(3..10).unwrap();
     assert_eq!(
         region.spans_for_id("bold"),
         &[
@@ -534,15 +565,14 @@ fn structural_span_operations_push_expand_contract_and_copy() {
     );
 
     // Unmerged adjacent spans outside a contraction stay unmerged.
-    let mut unmerged = AttributedSpans::new();
     let no_merge = AddAttributionOptions::new().with_auto_merge(false);
-    unmerged
+    let unmerged = AttributedSpans::new()
         .add_attribution_with_options(bold(), 0..3, no_merge)
-        .unwrap();
-    unmerged
+        .unwrap()
         .add_attribution_with_options(bold(), 3..6, no_merge)
+        .unwrap()
+        .contract_range(8..10)
         .unwrap();
-    unmerged.contract_range(8..10).unwrap();
     assert_eq!(
         unmerged.spans_for_id("bold"),
         &[
@@ -550,4 +580,100 @@ fn structural_span_operations_push_expand_contract_and_copy() {
             AttributionSpan::new(bold(), 3..6)
         ]
     );
+}
+
+#[test]
+fn transformations_do_not_mutate_original_and_share_untouched_buckets() {
+    let original = AttributedSpans::new()
+        .add_attribution(bold(), 0..6)
+        .unwrap()
+        .add_attribution(italics(), 2..8)
+        .unwrap();
+
+    let added = original.add_attribution(link("A"), 0..4).unwrap();
+    let removed = original.remove_attribution(&bold(), 0..3).unwrap();
+    let removed_by_id = original.remove_attributions_by_id("bold", 0..6).unwrap();
+    let removed_matching = original
+        .remove_attributions_matching(0..8, |a| a.id() == "italics")
+        .unwrap();
+    let toggled = original.toggle_attribution(bold(), 0..6).unwrap();
+    let cleared = original.clear_attributions(0..8).unwrap();
+    let pushed = original.push_back(4);
+    let gapped = original.push_back_from(3, 2);
+    let expanded = original.expand_at(3, 2);
+    let contracted = original.contract_range(2..4).unwrap();
+
+    // Original remains completely unchanged after every transformation.
+    assert_eq!(
+        original.spans_for_id("bold"),
+        &[AttributionSpan::new(bold(), 0..6)]
+    );
+    assert_eq!(
+        original.spans_for_id("italics"),
+        &[AttributionSpan::new(italics(), 2..8)]
+    );
+    assert_eq!(original.spans_for_id("link"), &[]);
+
+    // Untouched attribution buckets share backing storage via Arc.
+    assert!(std::ptr::eq(
+        original.spans_for_id("bold").as_ptr(),
+        added.spans_for_id("bold").as_ptr(),
+    ));
+    assert!(std::ptr::eq(
+        original.spans_for_id("italics").as_ptr(),
+        removed.spans_for_id("italics").as_ptr(),
+    ));
+    assert!(std::ptr::eq(
+        original.spans_for_id("italics").as_ptr(),
+        removed_by_id.spans_for_id("italics").as_ptr(),
+    ));
+    assert!(std::ptr::eq(
+        original.spans_for_id("bold").as_ptr(),
+        removed_matching.spans_for_id("bold").as_ptr(),
+    ));
+
+    // Verify expected outcomes of each derived value.
+    assert_eq!(toggled.spans_for_id("bold"), &[]);
+    assert!(cleared.is_empty());
+    assert_eq!(
+        pushed.spans_for_id("bold"),
+        &[AttributionSpan::new(bold(), 4..10)]
+    );
+    assert_eq!(
+        gapped.spans_for_id("bold"),
+        &[
+            AttributionSpan::new(bold(), 0..3),
+            AttributionSpan::new(bold(), 5..8)
+        ]
+    );
+    assert_eq!(
+        expanded.spans_for_id("bold"),
+        &[AttributionSpan::new(bold(), 0..8)]
+    );
+    assert_eq!(
+        contracted.spans_for_id("bold"),
+        &[AttributionSpan::new(bold(), 0..4)]
+    );
+}
+
+#[test]
+fn equal_spans_and_multi_attribution_spans_have_equal_hashes() {
+    let a = AttributedSpans::new()
+        .add_attribution(bold(), 0..5)
+        .unwrap()
+        .add_attribution(italics(), 2..7)
+        .unwrap();
+    let b = AttributedSpans::from_spans([
+        AttributionSpan::new(italics(), 2..7),
+        AttributionSpan::new(bold(), 0..5),
+    ])
+    .unwrap();
+
+    assert_eq!(a, b);
+    assert_eq!(hash_of(&a), hash_of(&b));
+
+    let collapsed_a = a.collapse_spans(7);
+    let collapsed_b = b.collapse_spans(7);
+    assert_eq!(collapsed_a, collapsed_b);
+    assert_eq!(hash_of(&collapsed_a), hash_of(&collapsed_b));
 }

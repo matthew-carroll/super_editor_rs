@@ -1,5 +1,5 @@
-//! Rendering-agnostic text paired with arbitrary semantic metadata spans and
-//! inline placeholders.
+//! Rendering-agnostic, immutable text paired with arbitrary semantic metadata
+//! spans and inline placeholders.
 //!
 //! `attributed_text` models rich text independently of any UI framework or
 //! text-shaping engine. Applications attach semantic [`Attribution`] values
@@ -7,15 +7,20 @@
 //! inline [`Placeholder`] objects to UTF-8 text, then query, collapse, edit,
 //! and translate offsets for native platform APIs.
 //!
+//! Both [`AttributedText`] and [`AttributedSpans`] are **immutable** value
+//! types backed by reference-counted structural sharing: every transformation
+//! leaves the original value unchanged and returns a new value, while cloning
+//! is $O(1)$.
+//!
 //! # Core types
 //!
-//! - [`AttributedText`] — UTF-8 text combined with [`AttributedSpans`] and
-//!   inline [`Placeholder`]s, plus structural edits (`insert`, `remove_range`,
-//!   `replace_range`, `copy_range`, `append`) and UTF-8 ↔ UTF-16 ↔ `char`
-//!   offset conversions.
-//! - [`AttributedSpans`] — Sorted, non-overlapping per-ID span collection with
-//!   conflict detection, collapsing ([`MultiAttributionSpan`]), and boundary
-//!   events ([`AttributionEvent`], [`SpanMarker`]).
+//! - [`AttributedText`] — Immutable UTF-8 text combined with
+//!   [`AttributedSpans`] and inline [`Placeholder`]s, plus value-returning
+//!   structural edits (`insert`, `remove_range`, `replace_range`, `copy_range`,
+//!   `append`) and UTF-8 ↔ UTF-16 ↔ `char` offset conversions.
+//! - [`AttributedSpans`] — Immutable, sorted, non-overlapping per-ID span
+//!   collection with conflict detection, collapsing ([`MultiAttributionSpan`]),
+//!   and boundary events ([`AttributionEvent`], [`SpanMarker`]).
 //! - [`Attribution`] / [`AttributionData`] / [`NamedAttribution`] — Extensible
 //!   type-erased attribution handles supporting custom payloads and merge rules.
 //! - [`Placeholder`] — Type-erased inline non-text content occupying a single
@@ -29,9 +34,9 @@
 //! let bold = Attribution::named("bold");
 //! let italics = Attribution::named("italics");
 //!
-//! let mut text = AttributedText::new("Hello, Super Editor!");
-//! text.add_attribution(bold.clone(), 7..19)?;
-//! text.add_attribution(italics.clone(), 13..19)?;
+//! let text = AttributedText::new("Hello, Super Editor!")
+//!     .add_attribution(bold.clone(), 7..19)?
+//!     .add_attribution(italics.clone(), 13..19)?;
 //!
 //! let runs = text.collapse_spans();
 //! assert_eq!(runs.len(), 4);
