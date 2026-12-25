@@ -4,9 +4,9 @@
 use std::borrow::Cow;
 
 use attributed_text::{
-    AttributedSpans, AttributedText, AttributedTextError, Attribution, AttributionData,
-    AttributionSpan, MultiAttributionSpan, PLACEHOLDER_CHAR, PLACEHOLDER_UTF8_LEN, Placeholder,
-    TextElement,
+    AddAttributionOptions, AttributedSpans, AttributedText, AttributedTextError, Attribution,
+    AttributionData, AttributionSpan, MultiAttributionSpan, PLACEHOLDER_CHAR, PLACEHOLDER_UTF8_LEN,
+    Placeholder, TextElement,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -45,7 +45,7 @@ fn utf8_utf16_and_char_conversions_with_multibyte_and_placeholders() {
     //   [mention] : 3 UTF-8 bytes (10..13), 1 char (4..5), 1 UTF-16 (5..6)
     //   "!"       : 1 UTF-8 byte  (13..14), 1 char (5..6), 1 UTF-16 (6..7)
     let mention = Placeholder::new(Mention { handle: "@matt" });
-    let mut text = AttributedText::builder()
+    let text = AttributedText::builder()
         .push_str("Aé中🦀")
         .push_placeholder(mention.clone(), [bold()])
         .unwrap()
@@ -159,8 +159,9 @@ fn to_plain_text_borrows_without_allocating_when_no_placeholders() {
 
 #[test]
 fn with_spans_validates_bounds_and_utf8_boundaries() {
-    let mut bad_bounds = AttributedSpans::new();
-    bad_bounds.add_attribution(bold(), 0..10).unwrap();
+    let bad_bounds = AttributedSpans::new()
+        .add_attribution(bold(), 0..10)
+        .unwrap();
     assert_eq!(
         AttributedText::with_spans("hi", bad_bounds),
         Err(AttributedTextError::InvalidRange {
@@ -169,15 +170,17 @@ fn with_spans_validates_bounds_and_utf8_boundaries() {
         })
     );
 
-    let mut bad_utf8 = AttributedSpans::new();
-    bad_utf8.add_attribution(bold(), 0..2).unwrap();
+    let bad_utf8 = AttributedSpans::new()
+        .add_attribution(bold(), 0..2)
+        .unwrap();
     assert_eq!(
         AttributedText::with_spans("🦀", bad_utf8),
         Err(AttributedTextError::InvalidUtf8Boundary { offset: 2 })
     );
 
-    let mut good = AttributedSpans::new();
-    good.add_attribution(bold(), 0..4).unwrap();
+    let good = AttributedSpans::new()
+        .add_attribution(bold(), 0..4)
+        .unwrap();
     let text = AttributedText::with_spans("🦀", good).unwrap();
     assert!(text.has_attribution_at(0, &bold()));
 }
@@ -185,9 +188,10 @@ fn with_spans_validates_bounds_and_utf8_boundaries() {
 #[test]
 fn insert_str_splits_or_merges_existing_spans_cleanly() {
     // Inserting with the same attribution merges across the insertion point.
-    let mut merged = AttributedText::new("Hello world");
-    merged.add_attribution(bold(), 0..11).unwrap();
-    merged.insert_str(5, " BIG", &[bold()]).unwrap();
+    let base = AttributedText::new("Hello world")
+        .add_attribution(bold(), 0..11)
+        .unwrap();
+    let merged = base.insert_str(5, " BIG", &[bold()]).unwrap();
     assert_eq!(merged.to_plain_text(), "Hello BIG world");
     assert_eq!(
         merged.spans().spans_for_id("bold"),
@@ -195,9 +199,7 @@ fn insert_str_splits_or_merges_existing_spans_cleanly() {
     );
 
     // Inserting plain text (no attributions) splits the surrounding bold span.
-    let mut split = AttributedText::new("Hello world");
-    split.add_attribution(bold(), 0..11).unwrap();
-    split.insert_str(5, " plain", &[]).unwrap();
+    let split = base.insert_str(5, " plain", &[]).unwrap();
     assert_eq!(split.to_plain_text(), "Hello plain world");
     assert_eq!(
         split.spans().spans_for_id("bold"),
@@ -206,9 +208,14 @@ fn insert_str_splits_or_merges_existing_spans_cleanly() {
             AttributionSpan::new(bold(), 11..17)
         ]
     );
+    // Original text remains unchanged.
+    assert_eq!(base.to_plain_text(), "Hello world");
+    assert_eq!(
+        base.spans().spans_for_id("bold"),
+        &[AttributionSpan::new(bold(), 0..11)]
+    );
 
-    // Conflicting apply_attributions fails atomically with document-relative range.
-    let before = split.clone();
+    // Conflicting apply_attributions fails with document-relative range.
     let err = split
         .insert_str(5, "!", &[link("A"), link("B")])
         .unwrap_err();
@@ -220,30 +227,31 @@ fn insert_str_splits_or_merges_existing_spans_cleanly() {
             conflict_range: 5..6,
         }
     );
-    assert_eq!(split, before);
 }
 
 #[test]
 fn insert_attributed_text_inside_same_id_span_does_not_conflict() {
-    let mut base = AttributedText::new("Hello world");
-    base.add_attribution(link("https://a.example"), 0..11)
+    let base = AttributedText::new("Hello world")
+        .add_attribution(link("https://a.example"), 0..11)
         .unwrap();
 
-    let mut inserted = AttributedText::new(" RUST");
-    inserted
+    let inserted = AttributedText::new(" RUST")
         .add_attribution(link("https://b.example"), 1..5)
         .unwrap();
 
-    base.insert(5, &inserted).unwrap();
-    assert_eq!(base.to_plain_text(), "Hello RUST world");
+    let combined = base.insert(5, &inserted).unwrap();
+    assert_eq!(combined.to_plain_text(), "Hello RUST world");
     assert_eq!(
-        base.spans().spans_for_id("link"),
+        combined.spans().spans_for_id("link"),
         &[
             AttributionSpan::new(link("https://a.example"), 0..5),
             AttributionSpan::new(link("https://b.example"), 6..10),
             AttributionSpan::new(link("https://a.example"), 10..16),
         ]
     );
+    // Neither operand was mutated.
+    assert_eq!(base.to_plain_text(), "Hello world");
+    assert_eq!(inserted.to_plain_text(), " RUST");
 }
 
 #[test]
@@ -253,7 +261,7 @@ fn structural_edits_preserve_placeholders_and_spans() {
 
     // "Hi [m1] and [m2]!"
     // offsets: "Hi " (0..3), m1 (3..6), " and " (6..11), m2 (11..14), "!" (14..15)
-    let mut text = AttributedText::builder()
+    let initial = AttributedText::builder()
         .push_str("Hi ")
         .push_placeholder(m1.clone(), [bold()])
         .unwrap()
@@ -263,25 +271,25 @@ fn structural_edits_preserve_placeholders_and_spans() {
         .push_str("!")
         .build();
 
-    assert_eq!(text.placeholder_at(3), Some(&m1));
-    assert_eq!(text.placeholder_at(11), Some(&m2));
+    assert_eq!(initial.placeholder_at(3), Some(&m1));
+    assert_eq!(initial.placeholder_at(11), Some(&m2));
 
     // Insert "there " at byte 3 (before m1) shifts both placeholders by +6.
-    text.insert_str(3, "there ", &[]).unwrap();
-    assert_eq!(text.to_plain_text(), "Hi there  and !");
-    assert_eq!(text.placeholder_at(9), Some(&m1));
-    assert_eq!(text.placeholder_at(17), Some(&m2));
+    let with_there = initial.insert_str(3, "there ", &[]).unwrap();
+    assert_eq!(with_there.to_plain_text(), "Hi there  and !");
+    assert_eq!(with_there.placeholder_at(9), Some(&m1));
+    assert_eq!(with_there.placeholder_at(17), Some(&m2));
     assert_eq!(
-        text.spans().spans_for_id("bold"),
+        with_there.spans().spans_for_id("bold"),
         &[AttributionSpan::new(bold(), 9..12)]
     );
     assert_eq!(
-        text.spans().spans_for_id("italics"),
+        with_there.spans().spans_for_id("italics"),
         &[AttributionSpan::new(italics(), 17..20)]
     );
 
     // copy_range spanning from m1 through m2 rebases placeholders & spans cleanly.
-    let slice = text.copy_range(9..20).unwrap();
+    let slice = with_there.copy_range(9..20).unwrap();
     assert_eq!(slice.to_plain_text(), " and ");
     assert_eq!(slice.placeholder_at(0), Some(&m1));
     assert_eq!(slice.placeholder_at(8), Some(&m2));
@@ -295,42 +303,48 @@ fn structural_edits_preserve_placeholders_and_spans() {
     );
 
     // Removing "there [m1] and " (3..17) drops m1 and shifts m2 down to offset 3.
-    text.remove_range(3..17).unwrap();
-    assert_eq!(text.to_plain_text(), "Hi !");
-    assert_eq!(text.placeholders().len(), 1);
-    assert_eq!(text.placeholder_at(3), Some(&m2));
-    assert_eq!(text.spans().spans_for_id("bold"), []);
+    let removed = with_there.remove_range(3..17).unwrap();
+    assert_eq!(removed.to_plain_text(), "Hi !");
+    assert_eq!(removed.placeholders().len(), 1);
+    assert_eq!(removed.placeholder_at(3), Some(&m2));
+    assert_eq!(removed.spans().spans_for_id("bold"), []);
     assert_eq!(
-        text.spans().spans_for_id("italics"),
+        removed.spans().spans_for_id("italics"),
         &[AttributionSpan::new(
             italics(),
             3..(3 + PLACEHOLDER_UTF8_LEN)
         )]
     );
 
-    // Replace m2 (3..6) with plain "everyone".
+    // Replace m2 (3..6) with attributed "everyone".
     let replacement = AttributedText::builder()
         .push_attributed("everyone", [bold()])
         .unwrap()
         .build();
-    text.replace_range(3..6, &replacement).unwrap();
-    assert_eq!(text.to_plain_text(), "Hi everyone!");
-    assert!(!text.has_placeholders());
+    let replaced = removed.replace_range(3..6, &replacement).unwrap();
+    assert_eq!(replaced.to_plain_text(), "Hi everyone!");
+    assert!(!replaced.has_placeholders());
     assert_eq!(
-        text.collapse_spans(),
+        replaced.collapse_spans(),
         vec![
             MultiAttributionSpan::new(vec![], 0..3),
             MultiAttributionSpan::new(vec![bold()], 3..11),
             MultiAttributionSpan::new(vec![], 11..12),
         ]
     );
+
+    // Earlier snapshots remain intact.
+    assert_eq!(initial.to_plain_text(), "Hi  and !");
+    assert_eq!(initial.placeholders().len(), 2);
+    assert_eq!(with_there.to_plain_text(), "Hi there  and !");
+    assert_eq!(removed.to_plain_text(), "Hi !");
 }
 
 #[test]
 fn append_merges_compatible_boundary_spans_and_shifts_placeholders() {
     let m = Placeholder::new(Mention { handle: "@rust" });
 
-    let mut left = AttributedText::builder()
+    let left = AttributedText::builder()
         .push_attributed("Super", [bold()])
         .unwrap()
         .build();
@@ -341,15 +355,229 @@ fn append_merges_compatible_boundary_spans_and_shifts_placeholders() {
         .unwrap()
         .build();
 
-    left.append(&right);
-    assert_eq!(left.to_plain_text(), "Super Editor ");
+    let combined = left.append(&right);
+    assert_eq!(combined.to_plain_text(), "Super Editor ");
     assert_eq!(
-        left.spans().spans_for_id("bold"),
+        combined.spans().spans_for_id("bold"),
         &[AttributionSpan::new(bold(), 0..13)]
     );
-    assert_eq!(left.placeholder_at(13), Some(&m));
+    assert_eq!(combined.placeholder_at(13), Some(&m));
     assert_eq!(
-        left.spans().spans_for_id("italics"),
+        combined.spans().spans_for_id("italics"),
         &[AttributionSpan::new(italics(), 13..16)]
+    );
+
+    // Operands are untouched.
+    assert_eq!(left.to_plain_text(), "Super");
+    assert!(!left.has_placeholders());
+    assert_eq!(right.to_plain_text(), " Editor ");
+}
+
+#[test]
+fn attribution_edits_preserve_original_and_share_text_and_placeholders() {
+    let mention = Placeholder::new(Mention { handle: "@matt" });
+    let original = AttributedText::builder()
+        .push_attributed("Hello ", [bold()])
+        .unwrap()
+        .push_placeholder(mention.clone(), [italics()])
+        .unwrap()
+        .push_str(" world")
+        .build();
+
+    let with_link = original
+        .add_attribution(link("https://a.example"), 0..5)
+        .unwrap();
+    let overwritten = with_link
+        .add_attribution_with_options(
+            link("https://b.example"),
+            0..5,
+            AddAttributionOptions::overwrite(),
+        )
+        .unwrap();
+    let toggled = overwritten.toggle_attribution(bold(), 0..6).unwrap();
+    let removed_one = overwritten.remove_attribution(&italics(), 6..9).unwrap();
+    let removed_by_id = overwritten.remove_attributions_by_id("link", 0..5).unwrap();
+    let removed_matching = overwritten
+        .remove_attributions_matching(0..overwritten.byte_len(), |a| a.id() == "bold")
+        .unwrap();
+    let cleared_range = overwritten.clear_attributions(0..6).unwrap();
+    let cleared_all = overwritten.clear_all_attributions();
+
+    // Every attribution-only transformation shares the backing text and placeholders.
+    for derived in [
+        &with_link,
+        &overwritten,
+        &toggled,
+        &removed_one,
+        &removed_by_id,
+        &removed_matching,
+        &cleared_range,
+        &cleared_all,
+    ] {
+        assert!(std::ptr::eq(
+            original.as_str_with_placeholders(),
+            derived.as_str_with_placeholders()
+        ));
+        assert!(std::ptr::eq(
+            original.placeholders(),
+            derived.placeholders()
+        ));
+    }
+
+    // Verify semantics of each derived value.
+    assert_eq!(
+        with_link.spans().spans_for_id("link"),
+        &[AttributionSpan::new(link("https://a.example"), 0..5)]
+    );
+    assert_eq!(
+        overwritten.spans().spans_for_id("link"),
+        &[AttributionSpan::new(link("https://b.example"), 0..5)]
+    );
+    assert_eq!(toggled.spans().spans_for_id("bold"), []);
+    assert_eq!(removed_one.spans().spans_for_id("italics"), []);
+    assert_eq!(removed_by_id.spans().spans_for_id("link"), []);
+    assert_eq!(removed_matching.spans().spans_for_id("bold"), []);
+    assert_eq!(cleared_range.spans().spans_for_id("bold"), []);
+    assert_eq!(cleared_range.spans().spans_for_id("link"), []);
+    assert_eq!(
+        cleared_range.spans().spans_for_id("italics"),
+        &[AttributionSpan::new(italics(), 6..9)]
+    );
+    assert!(cleared_all.spans().is_empty());
+
+    // Original is completely unchanged.
+    assert_eq!(
+        original.spans().spans_for_id("bold"),
+        &[AttributionSpan::new(bold(), 0..6)]
+    );
+    assert_eq!(
+        original.spans().spans_for_id("italics"),
+        &[AttributionSpan::new(italics(), 6..9)]
+    );
+    assert_eq!(original.spans().spans_for_id("link"), []);
+    assert_eq!(original.placeholder_at(6), Some(&mention));
+}
+
+#[test]
+fn replace_attributions_validates_and_shares_backing_storage() {
+    let mention = Placeholder::new(Mention { handle: "@rust" });
+    let base = AttributedText::builder()
+        .push_str("🦀 ")
+        .push_placeholder(mention.clone(), [bold()])
+        .unwrap()
+        .build();
+
+    // Replacing with equal spans short-circuits cleanly and shares backing storage.
+    let same = base.replace_attributions(base.spans().clone()).unwrap();
+    assert_eq!(same, base);
+    assert!(std::ptr::eq(
+        base.as_str_with_placeholders(),
+        same.as_str_with_placeholders()
+    ));
+    assert!(std::ptr::eq(base.placeholders(), same.placeholders()));
+
+    // Replacing with valid new spans preserves text & placeholders by sharing.
+    let new_spans = AttributedSpans::new()
+        .add_attribution(italics(), 0..base.byte_len())
+        .unwrap();
+    let replaced = base.replace_attributions(new_spans).unwrap();
+    assert!(std::ptr::eq(
+        base.as_str_with_placeholders(),
+        replaced.as_str_with_placeholders()
+    ));
+    assert!(std::ptr::eq(base.placeholders(), replaced.placeholders()));
+    assert_eq!(replaced.spans().spans_for_id("bold"), []);
+    assert_eq!(
+        replaced.spans().spans_for_id("italics"),
+        &[AttributionSpan::new(italics(), 0..base.byte_len())]
+    );
+    assert_eq!(replaced.placeholder_at(5), Some(&mention));
+
+    // Invalid UTF-8 boundary (middle of 4-byte emoji) is rejected.
+    let bad_utf8 = AttributedSpans::new()
+        .add_attribution(italics(), 0..2)
+        .unwrap();
+    assert_eq!(
+        base.replace_attributions(bad_utf8),
+        Err(AttributedTextError::InvalidUtf8Boundary { offset: 2 })
+    );
+
+    // Out-of-bounds span is rejected.
+    let bad_bounds = AttributedSpans::new()
+        .add_attribution(italics(), 0..(base.byte_len() + 1))
+        .unwrap();
+    assert_eq!(
+        base.replace_attributions(bad_bounds),
+        Err(AttributedTextError::InvalidRange {
+            range: 0..(base.byte_len() + 1),
+            len: Some(base.byte_len())
+        })
+    );
+}
+
+#[test]
+fn noop_structural_edits_share_backing_storage() {
+    let mention = Placeholder::new(Mention { handle: "@matt" });
+    let original = AttributedText::builder()
+        .push_attributed("Hello ", [bold()])
+        .unwrap()
+        .push_placeholder(mention, [italics()])
+        .unwrap()
+        .build();
+
+    let appended_empty = original.append(&AttributedText::empty());
+    let appended_empty_str = original.append_str("");
+    let inserted_empty = original.insert(0, &AttributedText::empty()).unwrap();
+    let inserted_empty_str = original.insert_str(0, "", &[]).unwrap();
+    let removed_empty = original.remove_range(3..3).unwrap();
+    let replaced_empty = original
+        .replace_range(3..3, &AttributedText::empty())
+        .unwrap();
+    let copied_full = original.copy_range(0..original.byte_len()).unwrap();
+
+    for same in [
+        &appended_empty,
+        &appended_empty_str,
+        &inserted_empty,
+        &inserted_empty_str,
+        &removed_empty,
+        &replaced_empty,
+        &copied_full,
+    ] {
+        assert_eq!(same, &original);
+        assert!(std::ptr::eq(
+            original.as_str_with_placeholders(),
+            same.as_str_with_placeholders()
+        ));
+        assert!(std::ptr::eq(original.placeholders(), same.placeholders()));
+    }
+}
+
+#[test]
+fn append_and_insert_placeholder_leave_original_unchanged() {
+    let m1 = Placeholder::new(Mention { handle: "@alice" });
+    let m2 = Placeholder::new(Mention { handle: "@bob" });
+
+    let base = AttributedText::new("Hi!");
+    let with_appended = base.append_placeholder(m1.clone());
+    let with_inserted = with_appended
+        .insert_placeholder(2, m2.clone(), &[italics()])
+        .unwrap();
+
+    assert_eq!(base.to_plain_text(), "Hi!");
+    assert!(!base.has_placeholders());
+
+    assert_eq!(with_appended.placeholder_at(3), Some(&m1));
+    assert_eq!(with_appended.placeholders().len(), 1);
+    assert!(with_appended.spans().is_empty());
+
+    assert_eq!(with_inserted.placeholder_at(2), Some(&m2));
+    assert_eq!(
+        with_inserted.placeholder_at(3 + PLACEHOLDER_UTF8_LEN),
+        Some(&m1)
+    );
+    assert_eq!(
+        with_inserted.spans().spans_for_id("italics"),
+        &[AttributionSpan::new(italics(), 2..5)]
     );
 }

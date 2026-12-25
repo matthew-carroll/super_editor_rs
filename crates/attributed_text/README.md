@@ -16,11 +16,12 @@ Most UI toolkits couple rich text to visual rendering structures (`NSAttributedS
 
 ## Features
 
+- **Immutable with structural sharing** — Both `AttributedText` and `AttributedSpans` are immutable value types backed by `Arc` structural sharing: every edit returns a new value while sharing unchanged text, spans, and placeholders, and cloning is $O(1)$.
 - **Zero dependencies & `#![forbid(unsafe_code)]`** — Pure `std` Rust that compiles anywhere (desktop, mobile, FFI, Wasm).
 - **Extensible typed attributions** — Attach simple `NamedAttribution`s (`"bold"`, `"italics"`) or arbitrary custom structs implementing `AttributionData` (hyperlinks, comment thread IDs, colors, mentions) with customizable merge rules.
-- **Guaranteed-valid, half-open spans** — Every range uses standard exclusive-end `Range<usize>` (`start..end`). Spans with different IDs overlap freely; spans with the same ID are stored sorted and non-overlapping with atomic conflict detection (or opt-in overwrite).
+- **Guaranteed-valid, half-open spans** — Every range uses standard exclusive-end `Range<usize>` (`start..end`). Spans with different IDs overlap freely; spans with the same ID are stored sorted and non-overlapping with conflict detection (or opt-in overwrite).
 - **Inline non-text placeholders** — Embed arbitrary `Placeholder` payloads (inline images, mention chips, math widgets) anchored to `'\u{FFFC}'` (`PLACEHOLDER_CHAR`), with zero-copy plain-text extraction when no placeholders are present.
-- **Structural text editing** — `insert`, `insert_str`, `insert_placeholder`, `remove_range`, `replace_range`, `copy_range`, and `append` keep all spans and placeholders synchronized automatically.
+- **Structural text editing** — `insert`, `insert_str`, `insert_placeholder`, `remove_range`, `replace_range`, `copy_range`, and `append` return new values with all spans and placeholders synchronized automatically.
 - **Native IME & platform coordinate helpers** — Canonical UTF-8 byte offsets with validated conversions to and from UTF-16 code units (Apple `NSRange`, Android, Win32/DirectWrite) and Unicode scalar (`char`) indices.
 - **Renderer-ready projections** — Collapse overlapping spans into contiguous `MultiAttributionSpan` runs or iterate ordered `AttributionEvent` / `SpanMarker` boundaries.
 
@@ -49,9 +50,9 @@ fn main() -> Result<(), attributed_text::AttributedTextError> {
     let bold = Attribution::named("bold");
     let italics = Attribution::named("italics");
 
-    let mut text = AttributedText::new("Hello, Super Editor!");
-    text.add_attribution(bold.clone(), 7..19)?;
-    text.add_attribution(italics.clone(), 13..19)?;
+    let text = AttributedText::new("Hello, Super Editor!")
+        .add_attribution(bold.clone(), 7..19)?
+        .add_attribution(italics.clone(), 13..19)?;
 
     // Collapse overlapping attributions into contiguous styled runs for rendering.
     for run in text.collapse_spans() {
@@ -111,16 +112,15 @@ let link_b = Attribution::new(LinkAttribution {
     url: "https://rust-lang.org".to_owned(),
 });
 
-let mut text = AttributedText::new("Visit Rust today");
-text.add_attribution(link_a, 6..10)?;
+let text = AttributedText::new("Visit Rust today").add_attribution(link_a, 6..10)?;
 
-// Conflicting same-ID attributions fail atomically by default...
+// Conflicting same-ID attributions fail without modifying `text`...
 assert!(text.add_attribution(link_b.clone(), 6..10).is_err());
 
-// ...or can explicitly overwrite existing conflicting spans:
-text.add_attribution_with_options(link_b, 6..10, AddAttributionOptions::overwrite())?;
+// ...or can explicitly overwrite existing conflicting spans, returning a new value:
+let updated = text.add_attribution_with_options(link_b, 6..10, AddAttributionOptions::overwrite())?;
 
-let active = text.attributions_at(6);
+let active = updated.attributions_at(6);
 let link = active[0].downcast_ref::<LinkAttribution>();
 assert_eq!(link.map(|l| l.url.as_str()), Some("https://rust-lang.org"));
 ```

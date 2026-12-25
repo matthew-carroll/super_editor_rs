@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::{
     AddAttributionOptions, AttributedSpans, AttributedTextError, Attribution, AttributionEvent,
@@ -21,8 +22,14 @@ pub enum TextElement<'a> {
     Placeholder(&'a Placeholder),
 }
 
-/// Plain UTF-8 text paired with semantic [`AttributedSpans`] and optional
-/// inline [`Placeholder`] objects.
+static EMPTY_PLACEHOLDERS: BTreeMap<usize, Placeholder> = BTreeMap::new();
+
+/// Immutable plain UTF-8 text paired with semantic [`AttributedSpans`] and
+/// optional inline [`Placeholder`] objects.
+///
+/// All transformation methods leave `self` unchanged and return a new
+/// [`AttributedText`], sharing unchanged text, spans, and placeholders via
+/// reference counting. Cloning an [`AttributedText`] is $O(1)$.
 ///
 /// # Indexing model
 ///
@@ -35,30 +42,32 @@ pub enum TextElement<'a> {
 /// `UTF-16`, Android `Spannable`, Windows Win32/DirectWrite), use
 /// [`Self::utf8_to_utf16`], [`Self::utf16_to_utf8`], [`Self::utf8_to_char`],
 /// and [`Self::char_to_utf8`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[must_use = "AttributedText is immutable; transformation methods return a new AttributedText"]
+#[derive(Default, Clone)]
 pub struct AttributedText {
-    text_with_placeholders: String,
+    text_with_placeholders: Option<Arc<str>>,
     spans: AttributedSpans,
-    placeholders: BTreeMap<usize, Placeholder>,
+    placeholders: Option<Arc<BTreeMap<usize, Placeholder>>>,
 }
 
 impl AttributedText {
     /// Creates an empty [`AttributedText`].
     pub const fn empty() -> Self {
         Self {
-            text_with_placeholders: String::new(),
+            text_with_placeholders: None,
             spans: AttributedSpans::new(),
-            placeholders: BTreeMap::new(),
+            placeholders: None,
         }
     }
 
     /// Creates a new [`AttributedText`] containing plain text with no
     /// attributions or placeholders.
     pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
         Self {
-            text_with_placeholders: text.into(),
+            text_with_placeholders: (!text.is_empty()).then(|| Arc::from(text)),
             spans: AttributedSpans::new(),
-            placeholders: BTreeMap::new(),
+            placeholders: None,
         }
     }
 
@@ -79,10 +88,41 @@ impl AttributedText {
             validate_range_in_str(&text, &span.range)?;
         }
         Ok(Self {
-            text_with_placeholders: text,
+            text_with_placeholders: (!text.is_empty()).then(|| Arc::from(text)),
             spans,
-            placeholders: BTreeMap::new(),
+            placeholders: None,
         })
+    }
+
+    fn from_parts(
+        text: String,
+        spans: AttributedSpans,
+        placeholders: BTreeMap<usize, Placeholder>,
+    ) -> Self {
+        Self {
+            text_with_placeholders: (!text.is_empty()).then(|| Arc::from(text)),
+            spans,
+            placeholders: (!placeholders.is_empty()).then(|| Arc::new(placeholders)),
+        }
+    }
+
+    fn clone_text(&self) -> Option<Arc<str>> {
+        self.text_with_placeholders.as_ref().map(Arc::clone)
+    }
+
+    fn clone_placeholders(&self) -> Option<Arc<BTreeMap<usize, Placeholder>>> {
+        self.placeholders.as_ref().map(Arc::clone)
+    }
+
+    fn with_same_text_and_placeholders(&self, spans: AttributedSpans) -> Self {
+        if self.spans.ptr_eq(&spans) {
+            return self.clone();
+        }
+        Self {
+            text_with_placeholders: self.clone_text(),
+            spans,
+            placeholders: self.clone_placeholders(),
+        }
     }
 
     /// Returns an [`AttributedTextBuilder`] for fluently assembling rich text
@@ -93,8 +133,8 @@ impl AttributedText {
 
     /// Returns the raw backing UTF-8 string, including a [`PLACEHOLDER_CHAR`]
     /// (`'\u{FFFC}'`) at every inline placeholder position.
-    pub const fn as_str_with_placeholders(&self) -> &str {
-        self.text_with_placeholders.as_str()
+    pub fn as_str_with_placeholders(&self) -> &str {
+        self.text_with_placeholders.as_deref().unwrap_or("")
     }
 
     /// Returns the plain text with all registered inline placeholders omitted.
@@ -111,45 +151,46 @@ impl AttributedText {
     /// Borrows directly from `self` without allocating when there are no
     /// placeholders.
     pub fn to_plain_text_with_replacement(&self, replacement: &str) -> Cow<'_, str> {
-        if self.placeholders.is_empty() {
-            return Cow::Borrowed(self.text_with_placeholders.as_str());
-        }
+        let text = self.as_str_with_placeholders();
+        let Some(placeholders) = self.placeholders.as_deref() else {
+            return Cow::Borrowed(text);
+        };
 
-        let mut output = String::with_capacity(self.text_with_placeholders.len());
+        let mut output = String::with_capacity(text.len());
         let mut cursor = 0;
-        for &offset in self.placeholders.keys() {
-            if let Some(chunk) = self.text_with_placeholders.get(cursor..offset) {
+        for &offset in placeholders.keys() {
+            if let Some(chunk) = text.get(cursor..offset) {
                 output.push_str(chunk);
             }
             output.push_str(replacement);
             cursor = offset + PLACEHOLDER_UTF8_LEN;
         }
-        if let Some(tail) = self.text_with_placeholders.get(cursor..) {
+        if let Some(tail) = text.get(cursor..) {
             output.push_str(tail);
         }
         Cow::Owned(output)
     }
 
     /// Returns the UTF-8 byte length of [`Self::as_str_with_placeholders`].
-    pub const fn byte_len(&self) -> usize {
-        self.text_with_placeholders.len()
+    pub fn byte_len(&self) -> usize {
+        self.as_str_with_placeholders().len()
     }
 
     /// Returns the number of Unicode scalar values (`char`s), counting each
     /// placeholder as `1`.
     pub fn char_len(&self) -> usize {
-        self.text_with_placeholders.chars().count()
+        self.as_str_with_placeholders().chars().count()
     }
 
     /// Returns the number of UTF-16 code units, counting each placeholder as
     /// `1` and each non-BMP scalar (such as emoji) as `2`.
     pub fn utf16_len(&self) -> usize {
-        self.text_with_placeholders.encode_utf16().count()
+        self.as_str_with_placeholders().encode_utf16().count()
     }
 
     /// Returns `true` if the text contains no characters or placeholders.
     pub const fn is_empty(&self) -> bool {
-        self.text_with_placeholders.is_empty()
+        self.text_with_placeholders.is_none()
     }
 
     /// Returns a read-only reference to the underlying [`AttributedSpans`].
@@ -158,18 +199,18 @@ impl AttributedText {
     }
 
     /// Returns all inline placeholders keyed by their UTF-8 byte offset.
-    pub const fn placeholders(&self) -> &BTreeMap<usize, Placeholder> {
-        &self.placeholders
+    pub fn placeholders(&self) -> &BTreeMap<usize, Placeholder> {
+        self.placeholders.as_deref().unwrap_or(&EMPTY_PLACEHOLDERS)
     }
 
     /// Returns `true` if this text contains at least one inline placeholder.
-    pub fn has_placeholders(&self) -> bool {
-        !self.placeholders.is_empty()
+    pub const fn has_placeholders(&self) -> bool {
+        self.placeholders.is_some()
     }
 
     /// Returns the inline [`Placeholder`] at `byte_offset`, if one exists there.
     pub fn placeholder_at(&self, byte_offset: usize) -> Option<&Placeholder> {
-        self.placeholders.get(&byte_offset)
+        self.placeholders().get(&byte_offset)
     }
 
     /// Returns the [`TextElement`] (either a [`char`] or an inline
@@ -181,23 +222,23 @@ impl AttributedText {
     /// - [`AttributedTextError::InvalidUtf8Boundary`] if `byte_offset` does not
     ///   lie on a UTF-8 character boundary.
     pub fn element_at(&self, byte_offset: usize) -> Result<TextElement<'_>, AttributedTextError> {
-        let len = self.byte_len();
+        let text = self.as_str_with_placeholders();
+        let len = text.len();
         if byte_offset >= len {
             return Err(AttributedTextError::OffsetOutOfBounds {
                 offset: byte_offset,
                 len,
             });
         }
-        if !self.text_with_placeholders.is_char_boundary(byte_offset) {
+        if !text.is_char_boundary(byte_offset) {
             return Err(AttributedTextError::InvalidUtf8Boundary {
                 offset: byte_offset,
             });
         }
-        if let Some(placeholder) = self.placeholders.get(&byte_offset) {
+        if let Some(placeholder) = self.placeholders().get(&byte_offset) {
             return Ok(TextElement::Placeholder(placeholder));
         }
-        self.text_with_placeholders
-            .get(byte_offset..)
+        text.get(byte_offset..)
             .and_then(|slice| slice.chars().next())
             .map(TextElement::Char)
             .ok_or(AttributedTextError::OffsetOutOfBounds {
@@ -220,7 +261,7 @@ impl AttributedText {
     ///   on a UTF-8 character boundary.
     pub fn utf8_to_utf16(&self, byte_offset: usize) -> Result<usize, AttributedTextError> {
         self.validate_offset(byte_offset)?;
-        let prefix = self.text_with_placeholders.get(..byte_offset).ok_or(
+        let prefix = self.as_str_with_placeholders().get(..byte_offset).ok_or(
             AttributedTextError::InvalidUtf8Boundary {
                 offset: byte_offset,
             },
@@ -237,7 +278,7 @@ impl AttributedText {
     /// out of bounds or falls in the middle of a UTF-16 surrogate pair.
     pub fn utf16_to_utf8(&self, utf16_offset: usize) -> Result<usize, AttributedTextError> {
         let mut utf16_acc = 0;
-        for (byte_idx, ch) in self.text_with_placeholders.char_indices() {
+        for (byte_idx, ch) in self.as_str_with_placeholders().char_indices() {
             if utf16_acc == utf16_offset {
                 return Ok(byte_idx);
             }
@@ -269,7 +310,7 @@ impl AttributedText {
     ///   on a UTF-8 character boundary.
     pub fn utf8_to_char(&self, byte_offset: usize) -> Result<usize, AttributedTextError> {
         self.validate_offset(byte_offset)?;
-        let prefix = self.text_with_placeholders.get(..byte_offset).ok_or(
+        let prefix = self.as_str_with_placeholders().get(..byte_offset).ok_or(
             AttributedTextError::InvalidUtf8Boundary {
                 offset: byte_offset,
             },
@@ -285,7 +326,7 @@ impl AttributedText {
     /// Returns [`AttributedTextError::InvalidCharOffset`] if `char_offset > self.char_len()`.
     pub fn char_to_utf8(&self, char_offset: usize) -> Result<usize, AttributedTextError> {
         let mut count = 0;
-        for (byte_idx, _) in self.text_with_placeholders.char_indices() {
+        for (byte_idx, _) in self.as_str_with_placeholders().char_indices() {
             if count == char_offset {
                 return Ok(byte_idx);
             }
@@ -470,10 +511,11 @@ impl AttributedText {
     }
 
     // -----------------------------------------------------------------------
-    // Attribution mutations
+    // Attribution transformations
     // -----------------------------------------------------------------------
 
-    /// Applies `attribution` over `range` using default [`AddAttributionOptions`].
+    /// Returns a new [`AttributedText`] with `attribution` applied over `range`
+    /// using default [`AddAttributionOptions`].
     ///
     /// # Errors
     ///
@@ -484,14 +526,18 @@ impl AttributedText {
     /// - [`AttributedTextError::ConflictingAttribution`] if an incompatible
     ///   attribution with the same ID overlaps `range`.
     pub fn add_attribution(
-        &mut self,
+        &self,
         attribution: Attribution,
         range: Range<usize>,
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.add_attribution_with_options(attribution, range, AddAttributionOptions::default())
     }
 
-    /// Applies `attribution` over `range` with custom [`AddAttributionOptions`].
+    /// Returns a new [`AttributedText`] with `attribution` applied over `range`
+    /// using custom [`AddAttributionOptions`].
+    ///
+    /// `self` is never modified, and the backing text and placeholders are
+    /// shared with the returned value.
     ///
     /// # Errors
     ///
@@ -503,78 +549,110 @@ impl AttributedText {
     ///   `options.overwrite_conflicting` is `false` and an incompatible
     ///   attribution with the same ID overlaps `range`.
     pub fn add_attribution_with_options(
-        &mut self,
+        &self,
         attribution: Attribution,
         range: Range<usize>,
         options: AddAttributionOptions,
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
-        self.spans
-            .add_attribution_with_options(attribution, range, options)
+        let spans = self
+            .spans
+            .add_attribution_with_options(attribution, range, options)?;
+        Ok(self.with_same_text_and_placeholders(spans))
     }
 
-    /// Removes `attribution` from `range`.
+    /// Returns a new [`AttributedText`] with `attribution` removed from `range`.
     ///
     /// # Errors
     ///
     /// Returns [`AttributedTextError::InvalidRange`] or
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
     pub fn remove_attribution(
-        &mut self,
+        &self,
         attribution: &Attribution,
         range: Range<usize>,
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
-        self.spans.remove_attribution(attribution, range)
+        let spans = self.spans.remove_attribution(attribution, range)?;
+        Ok(self.with_same_text_and_placeholders(spans))
     }
 
-    /// Removes all attributions with the given `id` from `range`.
+    /// Returns a new [`AttributedText`] with all attributions matching `id`
+    /// removed from `range`.
     ///
     /// # Errors
     ///
     /// Returns [`AttributedTextError::InvalidRange`] or
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
     pub fn remove_attributions_by_id(
-        &mut self,
+        &self,
         id: &str,
         range: Range<usize>,
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
-        self.spans.remove_attributions_by_id(id, range)
+        let spans = self.spans.remove_attributions_by_id(id, range)?;
+        Ok(self.with_same_text_and_placeholders(spans))
     }
 
-    /// Removes all attributions matching `predicate` from `range`.
+    /// Returns a new [`AttributedText`] with all attributions matching
+    /// `predicate` removed from `range`.
     ///
     /// # Errors
     ///
     /// Returns [`AttributedTextError::InvalidRange`] or
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
     pub fn remove_attributions_matching(
-        &mut self,
+        &self,
         range: Range<usize>,
         predicate: impl FnMut(&Attribution) -> bool,
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
-        self.spans.remove_attributions_matching(range, predicate)
+        let spans = self.spans.remove_attributions_matching(range, predicate)?;
+        Ok(self.with_same_text_and_placeholders(spans))
     }
 
-    /// Clears all attributions within `range`.
+    /// Returns a new [`AttributedText`] with all attributions cleared within
+    /// `range`.
     ///
     /// # Errors
     ///
     /// Returns [`AttributedTextError::InvalidRange`] or
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
-    pub fn clear_attributions(&mut self, range: Range<usize>) -> Result<(), AttributedTextError> {
+    pub fn clear_attributions(&self, range: Range<usize>) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
-        self.spans.clear_attributions(range)
+        let spans = self.spans.clear_attributions(range)?;
+        Ok(self.with_same_text_and_placeholders(spans))
     }
 
-    /// Removes every attribution span from this text.
-    pub fn clear_all_attributions(&mut self) {
-        self.spans.clear_all();
+    /// Returns a new [`AttributedText`] with every attribution span removed,
+    /// preserving the backing text and inline placeholders.
+    pub fn clear_all_attributions(&self) -> Self {
+        self.with_same_text_and_placeholders(AttributedSpans::new())
     }
 
-    /// Toggles `attribution` over `range`.
+    /// Returns a new [`AttributedText`] with the same backing text and inline
+    /// placeholders, replacing its [`AttributedSpans`] with `spans`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AttributedTextError::InvalidRange`] if any span exceeds the
+    /// byte length of `self`, or [`AttributedTextError::InvalidUtf8Boundary`]
+    /// if any span start or end does not lie on a UTF-8 character boundary.
+    pub fn replace_attributions(
+        &self,
+        spans: AttributedSpans,
+    ) -> Result<Self, AttributedTextError> {
+        if self.spans.ptr_eq(&spans) {
+            return Ok(self.clone());
+        }
+        let text = self.as_str_with_placeholders();
+        for span in spans.iter() {
+            validate_range_in_str(text, &span.range)?;
+        }
+        Ok(self.with_same_text_and_placeholders(spans))
+    }
+
+    /// Returns a new [`AttributedText`] with `attribution` toggled over `range`.
     ///
     /// If every byte in `range` already has `attribution`, removes it;
     /// otherwise adds it.
@@ -585,12 +663,13 @@ impl AttributedText {
     /// [`AttributedTextError::InvalidUtf8Boundary`], or
     /// [`AttributedTextError::ConflictingAttribution`].
     pub fn toggle_attribution(
-        &mut self,
+        &self,
         attribution: Attribution,
         range: Range<usize>,
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
-        self.spans.toggle_attribution(attribution, range)
+        let spans = self.spans.toggle_attribution(attribution, range)?;
+        Ok(self.with_same_text_and_placeholders(spans))
     }
 
     // -----------------------------------------------------------------------
@@ -605,12 +684,12 @@ impl AttributedText {
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
     pub fn substring(&self, range: Range<usize>) -> Result<&str, AttributedTextError> {
         self.validate_range(&range)?;
-        self.text_with_placeholders
-            .get(range.clone())
-            .ok_or(AttributedTextError::InvalidRange {
+        self.as_str_with_placeholders().get(range.clone()).ok_or(
+            AttributedTextError::InvalidRange {
                 range,
                 len: Some(self.byte_len()),
-            })
+            },
+        )
     }
 
     /// Copies a sub-range of this [`AttributedText`], including its clipped and
@@ -621,79 +700,147 @@ impl AttributedText {
     /// Returns [`AttributedTextError::InvalidRange`] or
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
     pub fn copy_range(&self, range: Range<usize>) -> Result<Self, AttributedTextError> {
+        self.validate_range(&range)?;
+        if range.start == range.end {
+            return Ok(Self::empty());
+        }
+        if range.start == 0 && range.end == self.byte_len() {
+            return Ok(self.clone());
+        }
+
         let slice = self.substring(range.clone())?.to_owned();
         let spans = self.spans.copy_region(range.clone())?;
         let placeholders = self
-            .placeholders
+            .placeholders()
             .range(range.clone())
             .filter(|&(&offset, _)| offset + PLACEHOLDER_UTF8_LEN <= range.end)
             .map(|(&offset, placeholder)| (offset - range.start, placeholder.clone()))
             .collect();
-        Ok(Self {
-            text_with_placeholders: slice,
+        Ok(Self::from_parts(slice, spans, placeholders))
+    }
+
+    /// Returns a new [`AttributedText`] with `other` appended to the end of
+    /// `self`, coalescing compatible touching spans at the boundary.
+    pub fn append(&self, other: &Self) -> Self {
+        if other.is_empty() {
+            return self.clone();
+        }
+        if self.is_empty() {
+            return other.clone();
+        }
+
+        let offset = self.byte_len();
+        let mut combined = String::with_capacity(offset + other.byte_len());
+        combined.push_str(self.as_str_with_placeholders());
+        combined.push_str(other.as_str_with_placeholders());
+
+        let spans = self.spans.splice_into_gap(offset, &other.spans, true);
+
+        let placeholders = if other.has_placeholders() {
+            let mut merged = self.placeholders().clone();
+            for (&p_offset, placeholder) in other.placeholders() {
+                merged.insert(offset + p_offset, placeholder.clone());
+            }
+            Some(Arc::new(merged))
+        } else {
+            self.clone_placeholders()
+        };
+
+        Self {
+            text_with_placeholders: Some(Arc::from(combined)),
             spans,
             placeholders,
-        })
-    }
-
-    /// Appends another [`AttributedText`] to the end of `self`, coalescing
-    /// compatible touching spans at the boundary.
-    pub fn append(&mut self, other: &Self) {
-        if other.is_empty() {
-            return;
-        }
-        let offset = self.byte_len();
-        self.text_with_placeholders
-            .push_str(&other.text_with_placeholders);
-        self.spans.splice_into_gap(offset, &other.spans, true);
-        for (&p_offset, placeholder) in &other.placeholders {
-            self.placeholders
-                .insert(offset + p_offset, placeholder.clone());
         }
     }
 
-    /// Appends plain text with no attributions to the end of `self`.
-    pub fn append_str(&mut self, text: &str) {
-        self.text_with_placeholders.push_str(text);
+    /// Returns a new [`AttributedText`] with plain `text` (carrying no
+    /// attributions) appended to the end of `self`.
+    pub fn append_str(&self, text: &str) -> Self {
+        if text.is_empty() {
+            return self.clone();
+        }
+        let existing = self.as_str_with_placeholders();
+        let mut combined = String::with_capacity(existing.len() + text.len());
+        combined.push_str(existing);
+        combined.push_str(text);
+
+        Self {
+            text_with_placeholders: Some(Arc::from(combined)),
+            spans: self.spans.clone(),
+            placeholders: self.clone_placeholders(),
+        }
     }
 
-    /// Appends an inline [`Placeholder`] with no attributions to the end of `self`.
-    pub fn append_placeholder(&mut self, placeholder: Placeholder) {
-        let offset = self.byte_len();
-        self.text_with_placeholders.push(PLACEHOLDER_CHAR);
-        self.placeholders.insert(offset, placeholder);
+    /// Returns a new [`AttributedText`] with an inline [`Placeholder`]
+    /// (carrying no attributions) appended to the end of `self`.
+    pub fn append_placeholder(&self, placeholder: Placeholder) -> Self {
+        let existing = self.as_str_with_placeholders();
+        let offset = existing.len();
+        let mut combined = String::with_capacity(offset + PLACEHOLDER_UTF8_LEN);
+        combined.push_str(existing);
+        combined.push(PLACEHOLDER_CHAR);
+
+        let mut placeholders = self.placeholders().clone();
+        placeholders.insert(offset, placeholder);
+
+        Self {
+            text_with_placeholders: Some(Arc::from(combined)),
+            spans: self.spans.clone(),
+            placeholders: Some(Arc::new(placeholders)),
+        }
     }
 
-    /// Inserts `other` at `byte_offset`, splitting any spans in `self` that
-    /// cross `byte_offset` and merging compatible touching spans at the splice
-    /// boundaries.
+    /// Returns a new [`AttributedText`] with `other` inserted at `byte_offset`,
+    /// splitting any spans in `self` that cross `byte_offset` and merging
+    /// compatible touching spans at the splice boundaries.
     ///
     /// # Errors
     ///
     /// - [`AttributedTextError::OffsetOutOfBounds`] if `byte_offset > self.byte_len()`.
     /// - [`AttributedTextError::InvalidUtf8Boundary`] if `byte_offset` is not
     ///   on a UTF-8 character boundary.
-    pub fn insert(&mut self, byte_offset: usize, other: &Self) -> Result<(), AttributedTextError> {
+    pub fn insert(&self, byte_offset: usize, other: &Self) -> Result<Self, AttributedTextError> {
         self.validate_offset(byte_offset)?;
         if other.is_empty() {
-            return Ok(());
+            return Ok(self.clone());
+        }
+        if self.is_empty() {
+            return Ok(other.clone());
+        }
+        if byte_offset == self.byte_len() {
+            return Ok(self.append(other));
         }
 
         let delta = other.byte_len();
-        self.text_with_placeholders
-            .insert_str(byte_offset, &other.text_with_placeholders);
-        self.spans.push_back_from(byte_offset, delta);
-        self.spans.splice_into_gap(byte_offset, &other.spans, true);
-        self.shift_placeholders_right(byte_offset, delta);
-        for (&p_offset, placeholder) in &other.placeholders {
-            self.placeholders
-                .insert(byte_offset + p_offset, placeholder.clone());
-        }
-        Ok(())
+        let combined = splice_str(
+            self.as_str_with_placeholders(),
+            byte_offset..byte_offset,
+            other.as_str_with_placeholders(),
+        );
+        let spans = self
+            .spans
+            .push_back_from(byte_offset, delta)
+            .splice_into_gap(byte_offset, &other.spans, true);
+
+        let placeholders = if self.has_placeholders() || other.has_placeholders() {
+            let mut merged = shift_placeholders_map(self.placeholders(), byte_offset, delta);
+            for (&p_offset, placeholder) in other.placeholders() {
+                merged.insert(byte_offset + p_offset, placeholder.clone());
+            }
+            Some(Arc::new(merged))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            text_with_placeholders: Some(Arc::from(combined)),
+            spans,
+            placeholders,
+        })
     }
 
-    /// Inserts plain `text` at `byte_offset` and applies `apply_attributions`
-    /// across the inserted range.
+    /// Returns a new [`AttributedText`] with plain `text` inserted at
+    /// `byte_offset` and `apply_attributions` applied across the inserted range.
     ///
     /// Existing spans strictly crossing `byte_offset` are split around the
     /// insertion point; if a split span is compatible with one of
@@ -707,27 +854,38 @@ impl AttributedText {
     /// - [`AttributedTextError::ConflictingAttribution`] if `apply_attributions`
     ///   itself contains two incompatible attributions with the same ID.
     pub fn insert_str(
-        &mut self,
+        &self,
         byte_offset: usize,
         text: &str,
         apply_attributions: &[Attribution],
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_offset(byte_offset)?;
         if text.is_empty() {
-            return Ok(());
+            return Ok(self.clone());
         }
 
         let inserted_spans = build_uniform_spans(text.len(), apply_attributions, byte_offset)?;
-        self.text_with_placeholders.insert_str(byte_offset, text);
-        self.spans.push_back_from(byte_offset, text.len());
-        self.spans
+        let combined = splice_str(
+            self.as_str_with_placeholders(),
+            byte_offset..byte_offset,
+            text,
+        );
+        let spans = self
+            .spans
+            .push_back_from(byte_offset, text.len())
             .splice_into_gap(byte_offset, &inserted_spans, true);
-        self.shift_placeholders_right(byte_offset, text.len());
-        Ok(())
+        let placeholders = self.shifted_placeholders_right(byte_offset, text.len());
+
+        Ok(Self {
+            text_with_placeholders: Some(Arc::from(combined)),
+            spans,
+            placeholders,
+        })
     }
 
-    /// Inserts an inline [`Placeholder`] at `byte_offset` and applies
-    /// `apply_attributions` to the placeholder's byte range.
+    /// Returns a new [`AttributedText`] with an inline [`Placeholder`] inserted
+    /// at `byte_offset` and `apply_attributions` applied to the placeholder's
+    /// byte range.
     ///
     /// # Errors
     ///
@@ -737,71 +895,111 @@ impl AttributedText {
     /// - [`AttributedTextError::ConflictingAttribution`] if `apply_attributions`
     ///   itself contains two incompatible attributions with the same ID.
     pub fn insert_placeholder(
-        &mut self,
+        &self,
         byte_offset: usize,
         placeholder: Placeholder,
         apply_attributions: &[Attribution],
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_offset(byte_offset)?;
         let inserted_spans =
             build_uniform_spans(PLACEHOLDER_UTF8_LEN, apply_attributions, byte_offset)?;
 
         let mut placeholder_buf = [0u8; PLACEHOLDER_UTF8_LEN];
         let placeholder_str = PLACEHOLDER_CHAR.encode_utf8(&mut placeholder_buf);
-        self.text_with_placeholders
-            .insert_str(byte_offset, placeholder_str);
-        self.spans.push_back_from(byte_offset, PLACEHOLDER_UTF8_LEN);
-        self.spans
+        let combined = splice_str(
+            self.as_str_with_placeholders(),
+            byte_offset..byte_offset,
+            placeholder_str,
+        );
+        let spans = self
+            .spans
+            .push_back_from(byte_offset, PLACEHOLDER_UTF8_LEN)
             .splice_into_gap(byte_offset, &inserted_spans, true);
-        self.shift_placeholders_right(byte_offset, PLACEHOLDER_UTF8_LEN);
-        self.placeholders.insert(byte_offset, placeholder);
-        Ok(())
+        let mut placeholders =
+            shift_placeholders_map(self.placeholders(), byte_offset, PLACEHOLDER_UTF8_LEN);
+        placeholders.insert(byte_offset, placeholder);
+
+        Ok(Self {
+            text_with_placeholders: Some(Arc::from(combined)),
+            spans,
+            placeholders: Some(Arc::new(placeholders)),
+        })
     }
 
-    /// Removes `range` from this text, contracting spans and removing/shifting
-    /// inline placeholders accordingly.
+    /// Returns a new [`AttributedText`] with `range` removed, contracting spans
+    /// and removing/shifting inline placeholders accordingly.
     ///
     /// # Errors
     ///
     /// Returns [`AttributedTextError::InvalidRange`] or
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
-    pub fn remove_range(&mut self, range: Range<usize>) -> Result<(), AttributedTextError> {
+    pub fn remove_range(&self, range: Range<usize>) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
         if range.start == range.end {
-            return Ok(());
+            return Ok(self.clone());
+        }
+        if range.start == 0 && range.end == self.byte_len() {
+            return Ok(Self::empty());
         }
 
         let removed_len = range.end - range.start;
-        self.text_with_placeholders.replace_range(range.clone(), "");
-        self.spans.contract_range(range.clone())?;
+        let reduced = splice_str(self.as_str_with_placeholders(), range.clone(), "");
+        let spans = self.spans.contract_range(range.clone())?;
 
-        let existing = std::mem::take(&mut self.placeholders);
-        for (offset, placeholder) in existing {
-            if offset < range.start {
-                self.placeholders.insert(offset, placeholder);
-            } else if offset >= range.end {
-                self.placeholders.insert(offset - removed_len, placeholder);
+        let placeholders = match self.placeholders.as_deref() {
+            None => None,
+            Some(existing)
+                if existing
+                    .last_key_value()
+                    .is_none_or(|(&last, _)| last < range.start) =>
+            {
+                self.clone_placeholders()
             }
-        }
-        Ok(())
+            Some(existing) => {
+                let mut updated = BTreeMap::new();
+                for (&offset, placeholder) in existing {
+                    if offset < range.start {
+                        updated.insert(offset, placeholder.clone());
+                    } else if offset >= range.end {
+                        updated.insert(offset - removed_len, placeholder.clone());
+                    }
+                }
+                (!updated.is_empty()).then(|| Arc::new(updated))
+            }
+        };
+
+        Ok(Self {
+            text_with_placeholders: (!reduced.is_empty()).then(|| Arc::from(reduced)),
+            spans,
+            placeholders,
+        })
     }
 
-    /// Replaces `range` with `replacement`, updating spans and inline
-    /// placeholders atomically.
+    /// Returns a new [`AttributedText`] with `range` replaced by `replacement`,
+    /// updating spans and inline placeholders accordingly.
     ///
     /// # Errors
     ///
     /// Returns [`AttributedTextError::InvalidRange`] or
     /// [`AttributedTextError::InvalidUtf8Boundary`] if `range` is invalid.
     pub fn replace_range(
-        &mut self,
+        &self,
         range: Range<usize>,
         replacement: &Self,
-    ) -> Result<(), AttributedTextError> {
+    ) -> Result<Self, AttributedTextError> {
         self.validate_range(&range)?;
+        if range.start == range.end {
+            return self.insert(range.start, replacement);
+        }
+        if replacement.is_empty() {
+            return self.remove_range(range);
+        }
+        if range.start == 0 && range.end == self.byte_len() {
+            return Ok(replacement.clone());
+        }
+
         let insert_at = range.start;
-        self.remove_range(range)?;
-        self.insert(insert_at, replacement)
+        self.remove_range(range)?.insert(insert_at, replacement)
     }
 
     // -----------------------------------------------------------------------
@@ -809,14 +1007,15 @@ impl AttributedText {
     // -----------------------------------------------------------------------
 
     fn validate_offset(&self, byte_offset: usize) -> Result<(), AttributedTextError> {
-        let len = self.byte_len();
+        let text = self.as_str_with_placeholders();
+        let len = text.len();
         if byte_offset > len {
             return Err(AttributedTextError::OffsetOutOfBounds {
                 offset: byte_offset,
                 len,
             });
         }
-        if !self.text_with_placeholders.is_char_boundary(byte_offset) {
+        if !text.is_char_boundary(byte_offset) {
             return Err(AttributedTextError::InvalidUtf8Boundary {
                 offset: byte_offset,
             });
@@ -825,20 +1024,59 @@ impl AttributedText {
     }
 
     fn validate_range(&self, range: &Range<usize>) -> Result<(), AttributedTextError> {
-        validate_range_in_str(&self.text_with_placeholders, range)
+        validate_range_in_str(self.as_str_with_placeholders(), range)
     }
 
-    fn shift_placeholders_right(&mut self, from_offset: usize, delta: usize) {
-        if delta == 0 || self.placeholders.is_empty() {
-            return;
+    fn shifted_placeholders_right(
+        &self,
+        from_offset: usize,
+        delta: usize,
+    ) -> Option<Arc<BTreeMap<usize, Placeholder>>> {
+        if delta == 0 {
+            return self.clone_placeholders();
         }
-        let shifted: Vec<(usize, Placeholder)> = self
-            .placeholders
-            .split_off(&from_offset)
-            .into_iter()
-            .map(|(offset, placeholder)| (offset + delta, placeholder))
-            .collect();
-        self.placeholders.extend(shifted);
+        let existing = self.placeholders.as_deref()?;
+        if existing
+            .last_key_value()
+            .is_none_or(|(&last, _)| last < from_offset)
+        {
+            return self.clone_placeholders();
+        }
+        Some(Arc::new(shift_placeholders_map(
+            existing,
+            from_offset,
+            delta,
+        )))
+    }
+}
+
+impl PartialEq for AttributedText {
+    fn eq(&self, other: &Self) -> bool {
+        let text_eq = match (&self.text_with_placeholders, &other.text_with_placeholders) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        };
+        if !text_eq || self.spans != other.spans {
+            return false;
+        }
+        match (&self.placeholders, &other.placeholders) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for AttributedText {}
+
+impl fmt::Debug for AttributedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttributedText")
+            .field("text_with_placeholders", &self.as_str_with_placeholders())
+            .field("spans", &self.spans)
+            .field("placeholders", self.placeholders())
+            .finish()
     }
 }
 
@@ -862,6 +1100,9 @@ impl From<String> for AttributedText {
 
 /// Fluent builder for constructing an [`AttributedText`] segment by segment.
 ///
+/// Internally buffers mutations so multi-segment construction runs in linear
+/// time before freezing into an immutable [`AttributedText`] on [`Self::build`].
+///
 /// # Example
 ///
 /// ```
@@ -883,21 +1124,25 @@ impl From<String> for AttributedText {
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct AttributedTextBuilder {
-    text: AttributedText,
+    text_with_placeholders: String,
+    spans_by_id: BTreeMap<String, Vec<AttributionSpan>>,
+    placeholders: BTreeMap<usize, Placeholder>,
 }
 
 impl AttributedTextBuilder {
     /// Creates an empty [`AttributedTextBuilder`].
     pub const fn new() -> Self {
         Self {
-            text: AttributedText::empty(),
+            text_with_placeholders: String::new(),
+            spans_by_id: BTreeMap::new(),
+            placeholders: BTreeMap::new(),
         }
     }
 
     /// Appends plain text with no attributions.
     #[must_use]
     pub fn push_str(mut self, text: &str) -> Self {
-        self.text.append_str(text);
+        self.text_with_placeholders.push_str(text);
         self
     }
 
@@ -912,9 +1157,14 @@ impl AttributedTextBuilder {
         text: &str,
         attributions: impl IntoIterator<Item = Attribution>,
     ) -> Result<Self, AttributedTextError> {
+        if text.is_empty() {
+            return Ok(self);
+        }
         let attributions: Vec<Attribution> = attributions.into_iter().collect();
-        let offset = self.text.byte_len();
-        self.text.insert_str(offset, text, &attributions)?;
+        let offset = self.text_with_placeholders.len();
+        let inserted_spans = build_uniform_spans(text.len(), &attributions, offset)?;
+        self.text_with_placeholders.push_str(text);
+        AttributedSpans::splice_into_vec_map(&mut self.spans_by_id, offset, &inserted_spans, true);
         Ok(self)
     }
 
@@ -931,23 +1181,73 @@ impl AttributedTextBuilder {
         attributions: impl IntoIterator<Item = Attribution>,
     ) -> Result<Self, AttributedTextError> {
         let attributions: Vec<Attribution> = attributions.into_iter().collect();
-        let offset = self.text.byte_len();
-        self.text
-            .insert_placeholder(offset, placeholder, &attributions)?;
+        let offset = self.text_with_placeholders.len();
+        let inserted_spans = build_uniform_spans(PLACEHOLDER_UTF8_LEN, &attributions, offset)?;
+        self.text_with_placeholders.push(PLACEHOLDER_CHAR);
+        AttributedSpans::splice_into_vec_map(&mut self.spans_by_id, offset, &inserted_spans, true);
+        self.placeholders.insert(offset, placeholder);
         Ok(self)
     }
 
     /// Appends an existing [`AttributedText`] value.
     #[must_use]
     pub fn push_text(mut self, text: &AttributedText) -> Self {
-        self.text.append(text);
+        if text.is_empty() {
+            return self;
+        }
+        let offset = self.text_with_placeholders.len();
+        self.text_with_placeholders
+            .push_str(text.as_str_with_placeholders());
+        AttributedSpans::splice_into_vec_map(&mut self.spans_by_id, offset, text.spans(), true);
+        for (&p_offset, placeholder) in text.placeholders() {
+            self.placeholders
+                .insert(offset + p_offset, placeholder.clone());
+        }
         self
     }
 
-    /// Consumes this builder and returns the finished [`AttributedText`].
+    /// Consumes this builder and returns the finished immutable [`AttributedText`].
     pub fn build(self) -> AttributedText {
-        self.text
+        AttributedText::from_parts(
+            self.text_with_placeholders,
+            AttributedSpans::from_vec_map(self.spans_by_id),
+            self.placeholders,
+        )
     }
+}
+
+/// Replaces `range` within `base` with `replacement`, returning a newly
+/// allocated [`String`].
+///
+/// Precondition: `range` has already been validated against `base`.
+fn splice_str(base: &str, range: Range<usize>, replacement: &str) -> String {
+    let prefix = base.get(..range.start).unwrap_or("");
+    let suffix = base.get(range.end..).unwrap_or("");
+    let mut output = String::with_capacity(prefix.len() + replacement.len() + suffix.len());
+    output.push_str(prefix);
+    output.push_str(replacement);
+    output.push_str(suffix);
+    output
+}
+
+/// Returns a cloned placeholder map with all offsets `>= from_offset` shifted
+/// right by `delta`.
+fn shift_placeholders_map(
+    existing: &BTreeMap<usize, Placeholder>,
+    from_offset: usize,
+    delta: usize,
+) -> BTreeMap<usize, Placeholder> {
+    existing
+        .iter()
+        .map(|(&offset, placeholder)| {
+            let new_offset = if offset >= from_offset {
+                offset + delta
+            } else {
+                offset
+            };
+            (new_offset, placeholder.clone())
+        })
+        .collect()
 }
 
 /// Validates that `range` is a valid, in-bounds UTF-8 range inside `text`.
@@ -980,7 +1280,7 @@ fn build_uniform_spans(
 ) -> Result<AttributedSpans, AttributedTextError> {
     let mut spans = AttributedSpans::new();
     for attribution in attributions {
-        spans
+        spans = spans
             .add_attribution(attribution.clone(), 0..len)
             .map_err(|err| match err {
                 AttributedTextError::ConflictingAttribution {
